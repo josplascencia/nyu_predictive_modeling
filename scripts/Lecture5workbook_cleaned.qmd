@@ -1,0 +1,554 @@
+---
+title: "Lecture 5 Workbook: SPC, ITS, and Difference-in-Differences"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: false
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+## Setup
+
+```{r}
+# Packages
+required <- c(
+  "qcc", "dplyr", "ggplot2", "here", "lubridate", "lmtest", "nlme",
+  "did", "broom", "scales"
+)
+
+to_install <- required[!sapply(required, requireNamespace, quietly = TRUE)]
+if (length(to_install) > 0) install.packages(to_install)
+invisible(lapply(required, library, character.only = TRUE))
+```
+
+```{r}
+possible_paths <- c(
+  "lecture5_data.RData",
+  file.path("data", "lecture5_data.RData"),
+  here("lecture5_data.RData"),
+  here("data", "lecture5_data.RData")
+)
+
+data_path <- possible_paths[file.exists(possible_paths)][1]
+if (is.na(data_path)) stop("Could not find")
+
+load(data_path)
+
+ls()
+```
+
+## Data checks and cleaning
+
+Some variables use sentinel values for missingness.
+
+-   `asa` uses `-99999` for missing values.
+-   `bmi` also appears to use `-99999` for missing values.
+
+```{r}
+pathwayCost <- pathwayCost %>%
+  mutate(
+    asa_raw = asa,
+    bmi_raw = bmi,
+    asa = ifelse(asa == -99999, NA, asa),
+    bmi = ifelse(bmi == -99999, NA, bmi),
+    sex = factor(sex),
+    YearMonth = as.integer(YearMonth),
+    YearMonthAsInteger = as.integer(YearMonthAsInteger),
+    postInt = as.integer(postInt),
+    treated = as.integer(treated)
+  )
+
+summary(pathwayCost[, c("costs", "asa", "bmi", "treated", "postInt")])
+```
+
+```{r}
+# Quick missingness check
+pathwayCost %>%
+  summarise(
+    n = n(),
+    missing_asa = sum(is.na(asa)),
+    missing_bmi = sum(is.na(bmi))
+  )
+```
+
+## Helper function
+
+```{r}
+make_month_matrix <- function(data, outcome) {
+  qcc.groups(
+    data[[outcome]],
+    data$YearMonth
+  )
+}
+```
+
+# 1. SPC for the intervention group: monthly costs
+
+## 1.1 Create the intervention dataset
+
+```{r}
+interventionGroup <- pathwayCost %>%
+  filter(treated == 1)
+
+interventionGroup %>%
+  summarise(
+    n = n(),
+    min_month = min(YearMonthAsInteger),
+    max_month = max(YearMonthAsInteger),
+    n_months = n_distinct(YearMonth)
+  )
+```
+
+## 1.2 SPC chart for monthly cost
+
+We use the first 24 months as the baseline and the remaining months as the monitoring period.
+
+```{r}
+intervention_cost_matrix <- make_month_matrix(interventionGroup, "costs")
+
+xbar_cost_intervention <- qcc(
+  data = intervention_cost_matrix[1:24, ],
+  newdata = intervention_cost_matrix[25:nrow(intervention_cost_matrix), ],
+  type = "xbar",
+  title = "SPC Chart: Monthly Mean Cost in the Treated Group"
+)
+```
+
+## 1.3 Interpretation
+
+SPC is descriptive rather than explicitly causal. If the post-intervention months cross control limits or show sustained runs, that suggests the process changed. It does **not** by itself prove the intervention caused the change.
+
+# 2. Exercise: SPC for ASA score in the intervention group
+
+## 2.1 Why look at ASA over time?
+
+ASA score is a rough indicator of patient severity / operative risk. Looking at ASA over time is useful because:
+
+1.  It tells us whether the case mix stayed similar before and after the intervention.
+2.  If patient severity changed over time, cost trends may reflect changing patient mix rather than the intervention itself.
+
+If ASA drifts upward after the intervention, higher costs could simply reflect sicker patients. If ASA drifts downward, lower costs could reflect easier cases.
+
+## 2.2 SPC chart for ASA: corrected solution
+
+```{r}
+asa_matrix <- make_month_matrix(interventionGroup, "asa")
+
+xbar_asa_intervention <- qcc(
+  data = asa_matrix[1:24, ],
+  newdata = asa_matrix[25:nrow(asa_matrix), ],
+  type = "xbar",
+  title = "SPC Chart: Monthly Mean ASA in the Treated Group"
+)
+```
+
+## 2.3 What went wrong in the original version?
+
+The original notebook would likely produce absurd ASA summaries because it was averaging the sentinel value `-99999` as if it were a real ASA score.
+
+A quick demonstration:
+
+```{r}
+pathwayCost %>%
+  filter(treated == 1) %>%
+  group_by(YearMonth) %>%
+  summarise(
+    mean_asa_bad = mean(asa_raw),
+    mean_asa_clean = mean(asa, na.rm = TRUE),
+    n_missing_asa = sum(is.na(asa)),
+    .groups = "drop"
+  ) %>%
+  filter(n_missing_asa > 0) %>%
+  head()
+```
+
+### Answer
+
+What is happening is not a real clinical shift in ASA. It is a **data-coding problem**.
+
+### Fix
+
+Recode `-99999` to `NA` before summarising or modelling.
+
+# 3. Interrupted time series (ITS): treated group
+
+## 3.1 Build monthly treated-group summary data
+
+```{r}
+treatedMonthSummary <- pathwayCost %>%
+  filter(treated == 1) %>%
+  group_by(YearMonth, YearMonthAsInteger) %>%
+  summarise(
+    meanCost = mean(costs, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(YearMonthAsInteger) %>%
+  mutate(
+    t = row_number(),
+    intervention = ifelse(t > 24, 1, 0),
+    timeAfterIntervention = pmax(0, t - 24)
+  )
+
+treatedMonthSummary
+```
+
+## 3.2 What do the ITS variables mean?
+
+-   `t`: the month index from the start of observation.
+-   `intervention`: an indicator for post-intervention months.
+-   `timeAfterIntervention`: the number of months since the intervention started.
+
+This parameterization is easier to interpret than using `t * intervention` directly, because the post-period slope change now begins at `1` in the first post month rather than jumping to `25`.
+
+## 3.3 Check autocorrelation
+
+```{r}
+acf(
+  treatedMonthSummary$meanCost,
+  main = "ACF of Monthly Mean Cost (Treated Group)"
+)
+```
+
+```{r}
+itsModel_treated_lm <- lm(
+  meanCost ~ t + intervention + timeAfterIntervention,
+  data = treatedMonthSummary
+)
+
+dwtest(itsModel_treated_lm)
+```
+
+## 3.4 Why does autocorrelation matter?
+
+Autocorrelation matters because adjacent months are usually not independent. If we ignore that dependence:
+
+1.  Standard errors can be too small.
+2.  Confidence intervals can be too narrow.
+3.  We may overstate evidence for an intervention effect.
+
+A significant Durbin-Watson test would suggest residual autocorrelation remains in the linear model.
+
+## 3.5 Ordinary ITS model
+
+```{r}
+summary(itsModel_treated_lm)
+confint(itsModel_treated_lm)
+```
+
+### Interpretation guide
+
+-   `(Intercept)`: estimated starting level.
+-   `t`: pre-intervention monthly trend.
+-   `intervention`: immediate level change right after intervention.
+-   `timeAfterIntervention`: change in slope after intervention.
+
+### Substantive reading
+
+In this dataset, the treated-group ITS usually suggests:
+
+-   little evidence of a strong baseline pre-trend,
+-   a possible positive immediate level shift,
+-   and a negative change in slope after the intervention.
+
+The level and slope terms look modest rather than overwhelming, so interpretation should be cautious.
+
+## 3.6 ITS with AR(1) errors
+
+```{r}
+itsModel_treated_ar1 <- gls(
+  meanCost ~ t + intervention + timeAfterIntervention,
+  data = treatedMonthSummary,
+  correlation = corAR1(form = ~ t)
+)
+
+summary(itsModel_treated_ar1)
+intervals(itsModel_treated_ar1)
+```
+
+### Expected comparison with the ordinary linear model
+
+After allowing AR(1) correlation, standard errors often increase and confidence intervals often widen. That matters because borderline findings can become less convincing once serial correlation is handled correctly.
+
+## 3.7 Plot observed, fitted, and counterfactual series
+
+```{r}
+# Fitted values from the ITS model
+ treatedMonthSummary <- treatedMonthSummary %>%
+  mutate(its_pred = predict(itsModel_treated_lm))
+
+# Pre-intervention model for counterfactual projection
+preModel <- lm(
+  meanCost ~ t,
+  data = treatedMonthSummary %>% filter(intervention == 0)
+)
+
+treatedMonthSummary <- treatedMonthSummary %>%
+  mutate(
+    preTrend = predict(preModel, newdata = treatedMonthSummary),
+    counterfactual = ifelse(intervention == 1, preTrend, NA)
+  )
+
+ treatedMonthSummary %>%
+  ggplot(aes(x = t)) +
+  geom_line(aes(y = meanCost), linewidth = 1) +
+  geom_line(aes(y = preTrend), linetype = "dashed", linewidth = 1) +
+  geom_line(aes(y = its_pred), linewidth = 1) +
+  geom_line(aes(y = counterfactual), linetype = "dashed", linewidth = 1) +
+  geom_vline(xintercept = 24.5, linetype = "dotted") +
+  labs(
+    x = "Month",
+    y = "Mean cost",
+    title = "Interrupted Time Series: Treated Group",
+    subtitle = "Observed values, fitted ITS, and post-intervention counterfactual"
+  ) +
+  theme_minimal()
+```
+
+# 4. ITS for the comparator group
+
+The comparator group lets us see whether similar secular changes occurred even without the intervention.
+
+```{r}
+comparatorMonthSummary <- pathwayCost %>%
+  filter(treated == 0) %>%
+  group_by(YearMonth, YearMonthAsInteger) %>%
+  summarise(
+    meanCost = mean(costs, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(YearMonthAsInteger) %>%
+  mutate(
+    t = row_number(),
+    intervention = ifelse(t > 24, 1, 0),
+    timeAfterIntervention = pmax(0, t - 24)
+  )
+
+itsModel_comparator_lm <- lm(
+  meanCost ~ t + intervention + timeAfterIntervention,
+  data = comparatorMonthSummary
+)
+
+summary(itsModel_comparator_lm)
+confint(itsModel_comparator_lm)
+```
+
+### Interpretation
+
+In the comparator group, evidence for a meaningful post-period change is weaker. That strengthens the case that the treated-group pattern may not be purely a background trend, although this still falls short of definitive causal proof.
+
+# 5. Patient-level ITS model
+
+Monthly averages are convenient, but patient-level models allow covariate adjustment.
+
+## 5.1 Naive linear model
+
+```{r}
+patient_its_treated <- lm(
+  costs ~ YearMonthAsInteger + postInt + I(pmax(0, YearMonthAsInteger - 24)) + asa + sex + bmi,
+  data = pathwayCost %>% filter(treated == 1)
+)
+
+summary(patient_its_treated)
+confint(patient_its_treated)
+```
+
+## 5.2 Why is this model still naive?
+
+This model is still naive because:
+
+1.  **Cost is highly right-skewed**, so Gaussian linear regression may fit poorly.
+2.  **ASA is ordinal**, so treating it as a perfectly linear continuous predictor is a simplification.
+3.  **BMI may be non-linear**, so a spline or categories could fit better.
+4.  **Residual dependence and heteroskedasticity** may remain.
+
+## 5.3 A more defensible extension: Gamma GLM
+
+Because costs are positive and skewed, a Gamma model with log link is often more defensible.
+
+```{r}
+gamma_its_treated <- glm(
+  costs ~ YearMonthAsInteger + postInt + I(pmax(0, YearMonthAsInteger - 24)) + asa + sex + bmi,
+  family = Gamma(link = "log"),
+  data = pathwayCost %>% filter(treated == 1)
+)
+
+summary(gamma_its_treated)
+exp(coef(gamma_its_treated))
+```
+
+# 6. Difference-in-differences (DiD)
+
+## 6.1 Inspect the 2 x 2 design
+
+```{r}
+table(pathwayCost$treated, pathwayCost$postInt)
+```
+
+```{r}
+pathwayCost %>%
+  group_by(treated, postInt) %>%
+  summarise(
+    count = n(),
+    meanCost = mean(costs, na.rm = TRUE),
+    .groups = "drop"
+  )
+```
+
+## 6.2 Plot monthly group means first
+
+A DiD model is much easier to interpret if you first look at the group trends.
+
+```{r}
+monthlyDid <- pathwayCost %>%
+  group_by(treated, YearMonthAsInteger) %>%
+  summarise(meanCost = mean(costs, na.rm = TRUE), .groups = "drop")
+
+monthlyDid %>%
+  ggplot(aes(x = YearMonthAsInteger, y = meanCost, color = factor(treated))) +
+  geom_line(linewidth = 1) +
+  geom_vline(xintercept = 24.5, linetype = "dotted") +
+  labs(
+    x = "Month",
+    y = "Mean cost",
+    color = "Treated",
+    title = "Monthly Mean Cost by Group"
+  ) +
+  theme_minimal()
+```
+
+## 6.3 Simple DiD model
+
+```{r}
+didModel <- lm(
+  costs ~ treated + postInt + treated:postInt,
+  data = pathwayCost
+)
+
+summary(didModel)
+confint(didModel)
+```
+
+### Main answer
+
+The main DiD estimate is the **interaction term** `treated:postInt`.
+
+-   A **positive** interaction means the treated group increased more, or fell less, than the comparator after the intervention.
+-   A **negative** interaction means the treated group increased less, or fell more, than the comparator after the intervention.
+
+In this dataset, the interaction is typically **negative**, which is consistent with a relative reduction in cost for the treated group after the intervention.
+
+## 6.4 Why the interaction matters more than the main effects
+
+The main effects do not answer the causal question of interest.
+
+-   `treated` captures the baseline treated-vs-control difference.
+-   `postInt` captures the overall post-period change shared by everyone.
+-   `treated:postInt` captures the **extra post-period change in the treated group beyond the comparator trend**.
+
+That is the core DiD contrast.
+
+## 6.5 Important caveat: parallel trends
+
+A DiD estimate is only convincing if the treated and comparator groups would have followed parallel trends absent the intervention. That assumption should never be taken for granted. The monthly plot above is a minimum diagnostic.
+
+# 7. Placebo checks
+
+A placebo analysis asks whether the model finds an apparent intervention effect for something that should not plausibly be changed by the intervention.
+
+## 7.1 Placebo using sex composition
+
+The intervention should not biologically change patient sex. A sex placebo is really a **composition check**: did the treated group start seeing a different mix of patients after the intervention?
+
+```{r}
+# Example: probability that sex == second category, purely as a case-mix check
+sex_placebo <- glm(
+  I(as.numeric(sex) == 2) ~ treated + postInt + treated:postInt,
+  family = binomial(),
+  data = pathwayCost
+)
+
+summary(sex_placebo)
+```
+
+### Interpretation
+
+A clear post-intervention shift in sex composition would suggest case-mix change, selection, or coding shifts rather than a true intervention effect on sex.
+
+## 7.2 Placebo using BMI
+
+BMI is also useful as a placebo or balance check, provided it was not directly targeted by the intervention.
+
+```{r}
+bmi_placebo <- lm(
+  bmi ~ treated + postInt + treated:postInt,
+  data = pathwayCost
+)
+
+summary(bmi_placebo)
+confint(bmi_placebo)
+```
+
+### Interpretation
+
+If the intervention appears to affect BMI, that would raise concern about changing patient composition, measurement changes, or broader secular confounding.
+
+# 8. Advanced extension: Semmelweis example
+
+```{r}
+Semmelweis %>%
+  mutate(mortRate = Deaths / Births * 100) %>%
+  ggplot(aes(Year, mortRate, colour = Wing)) +
+  geom_line() +
+  geom_vline(xintercept = 1846, linetype = "dashed") +
+  labs(
+    y = "Maternal mortality (%)",
+    title = "Semmelweis Handwashing Intervention"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+Semmelweis <- Semmelweis %>%
+  mutate(
+    t = Year - min(Year) + 1,
+    post = if_else(Year >= 1846, 1, 0),
+    arm = if_else(Wing == "Dr", 1, 0),
+    timeAfter = if_else(Year >= 1846, Year - 1846 + 1, 0)
+  )
+
+did_its_pois <- glm(
+  Deaths ~ arm + t + post + timeAfter + arm:post + arm:timeAfter + offset(log(Births)),
+  family = poisson(link = "log"),
+  data = Semmelweis
+)
+
+summary(did_its_pois)
+exp(coef(did_its_pois))
+exp(confint(did_its_pois))
+```
+
+# 9. Final reflection
+
+## Main substantive takeaways
+
+1.  **SPC** is useful for detecting whether the post-intervention process looks different from the baseline process, but it is not a causal design on its own.
+2.  **ITS** is stronger because it explicitly estimates level and slope changes over time, but serial correlation and concurrent changes still matter.
+3.  **DiD** adds a comparator and is often the most compelling of the three here, assuming the comparator is credible and pre-intervention trends are reasonably parallel.
+4.  The notebook’s most important technical issue was **failure to recode sentinel missing values** before analysis.
+
+## Which method is most convincing here?
+
+For causal interpretation, **DiD is usually more convincing than treated-only ITS or SPC**, because it uses an explicit comparison group. But that only holds if the comparator is appropriate and the parallel-trends assumption is at least plausible.
+
+## Major limitations
+
+-   Possible case-mix changes over time.
+-   Missing-value coding problems in the raw data.
+-   Skewed cost outcome.
+-   Limited follow-up and unequal time series lengths across groups.
+-   Potential residual confounding and secular trends.
